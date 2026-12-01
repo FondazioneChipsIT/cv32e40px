@@ -18,20 +18,21 @@
 //                                                                         //
 // Contributors: Pascal Gouedo, Dolphin Design <pascal.gouedo@dolphin.fr>  //
 //                                                                         //
-// Description:  Top level module of CV32E40P instantiating the Core and   //
-//               an optional CVFPU with its clock gating cell.             //
+// Description:  Top level module of CV32E40PX instantiating the Core      //
+//               and an optional CVFPU with its clock gating cell.         //
 //                                 +                                       //
 //               obi_atop_resolver to test lr.w & sc.w                     //
 //                                                                         //
 /////////////////////////////////////////////////////////////////////////////
 
-// --- TIP FOR QUICK USAGE ---
-// when you launch the commands < make comp ... > and < make test ... >,
+// ----- TIP FOR QUICK USAGE -----
+// When you launch the commands < make comp ... > and < make test ... >,
 // the makefiles look for the file name "cv32e40px_top.sv".
 // Instead of dealing with them, it's quicker and easier to just rename this file:
 // - "cv32e40px_top.sv" if you want to run any test that concerns the Zalrsc extension
 //   (which means you need to instanciate the obi_atop_resolver);
 // - "cv32e40px_top_zalrsc.sv" if you are not interested in this top wrapper.
+// -------------------------------
 
 `include "obi/typedef.svh"
 
@@ -253,7 +254,7 @@ module cv32e40px_top
       .core_sleep_o  (core_sleep_o)
   );
 
-  // complete OBI configuration (obi_cfg_t) for Subordinate (core) and Manager (memoria)
+  // complete OBI configuration (obi_cfg_t) for Subordinate (core) and Manager (memory)
 
   localparam obi_pkg::obi_cfg_t SbrPortObiCfg = '{
       UseRReady:   1'b0, // CV32E40PX does not use rready
@@ -351,7 +352,9 @@ module cv32e40px_top
       .mgr_port_obi_a_optional_t(mgr_port_obi_a_optional_t),
       .mgr_port_obi_r_optional_t(mgr_port_obi_r_optional_t),
       .LrScEnable               (1'b1),
-      .RegisterAmo              (1'b0)
+      .RegisterAmo              (1'b0),
+      .NumTxns                  (2),
+      .LRSC_ONLY                (1'b1)  // AMO operations handled by core, atop_resolver coverts their memory accesses in LR and SC
     ) obi_atop_resolver_i (
       .clk_i         (clk_i),
       .rst_ni        (rst_ni),
