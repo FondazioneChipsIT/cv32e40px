@@ -71,11 +71,13 @@ module cv32e40px_load_store_unit #(
 
     output logic busy_o,
 
-    // RV32A AMO
+    // RV32A AMO & LR/SC
     input logic        amo_insn_i,
+    input logic        lr_insn_i,
+    input logic        sc_insn_i,
     input logic        amo_write_phase_i,
     input logic [31:0] amo_wdata_i,
-    input logic        amo_misaligned_end_i
+    input logic        atomic_misaligned_end_i
 );
 
   localparam DEPTH = 2;  // Maximum number of outstanding transactions
@@ -374,7 +376,7 @@ module cv32e40px_load_store_unit #(
   always_comb begin
     data_misaligned_o = 1'b0;
 
-    if (amo_misaligned_end_i == 1'b1) begin
+    if (atomic_misaligned_end_i == 1'b1) begin
       data_misaligned_o = 1'b0;
     end else if ((data_req_ex_i == 1'b1) && (data_misaligned_ex_i == 1'b0)) begin
       case (data_type_ex_i)
@@ -384,7 +386,13 @@ module cv32e40px_load_store_unit #(
         end
         2'b01: // half word
         begin
-          if (data_addr_int[1:0] == 2'b11) data_misaligned_o = 1'b1;
+          if (amo_insn_i) begin
+            // Zabha requires natural 2-byte alignment (any odd address must trap)
+            if (data_addr_int[0] != 1'b0) data_misaligned_o = 1'b1;
+          end else begin
+            // Standard LH/SH splits only when crossing the 32-bit word boundary
+            if (data_addr_int[1:0] == 2'b11) data_misaligned_o = 1'b1;
+          end
         end
       endcase  // case (data_type_ex_i)
     end
@@ -418,17 +426,22 @@ module cv32e40px_load_store_unit #(
       // OBI compatible (avoids combinatorial path from data_rvalid_i to data_req_o).
       // Multiple trans_* transactions can be issued (and accepted) before a response
       // (resp_*) is received.
-      // We must invalid the transaction in case of AMO misalignment, otherwise there will be an unwanted data request.
-      // The AMO misalignment procedure generates an address-misaligned exception and takes place
+      // We must invalid the transaction in case of AMO/LR/SC address misalignment,
+      // otherwise there will be an unwanted data request.
+      // The AMO/LR/SC misalignment procedure generates an address-misaligned exception and takes place
       // during two separe states/clock-cycles after the DECODE phase is completed:
-      // - in the first clock cycle the LSU discovers the misalignment (AMO_READ_WAIT) --> !(amo_insn_i && data_misaligned_o)
-      // - in the second clock cycle the controller generates the address-misaligned exception (FLUSH_WB) --> !amo_misaligned_end_i
-      assign trans_valid = data_req_ex_i && (cnt_q < DEPTH) && !(amo_insn_i && data_misaligned_o) && !amo_misaligned_end_i;
+      // - in the first clock cycle the LSU discovers the misalignment (AMO_READ_WAIT/LR_SC_WAIT)
+      // - in the second clock cycle the controller generates the correct address-misaligned exception (FLUSH_WB)
+      assign trans_valid = data_req_ex_i && (cnt_q < DEPTH) &&
+                           !((amo_insn_i || lr_insn_i || sc_insn_i) && data_misaligned_o) &&  // AMO_READ_WAIT/LR_SC_WAIT
+                           !atomic_misaligned_end_i;                                          // FLUSH_WB
     end else begin : gen_pulp_obi
       // Legacy PULP OBI behavior, i.e. only issue subsequent transaction if preceding transfer
       // is about to finish (re-introducing timing critical path from data_rvalid_i to data_req_o)
       assign trans_valid = (cnt_q == 2'b00) ? data_req_ex_i && (cnt_q < DEPTH) :
-                                              data_req_ex_i && (cnt_q < DEPTH) && resp_valid; // && !(amo_insn_i && data_misaligned_o) && !amo_misaligned_end_i
+                                              data_req_ex_i && (cnt_q < DEPTH) && resp_valid;
+                                              // && !((amo_insn_i || lr_insn_i || sc_insn_i) && data_misaligned_o)
+                                              // && !atomic_misaligned_end_i;
     end
   endgenerate
 
