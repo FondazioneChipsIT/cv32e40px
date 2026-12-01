@@ -405,9 +405,11 @@ module cv32e40px_core
   logic amo_write_phase_ex;  // 1'b1 when in AMO's second cycle (ALU ex + store)
   logic [31:0] amo_wdata_ex; // will exit from the EX-stage, also goes into LSU
   logic amo_load_done;
-
-  logic amo_insn_dec; // connects ID stage's (decoder's) output to LSU's input
-  logic amo_misaligned_end; // connects ID stage's (controller's) output to LSU's input
+  // signals for RV32A AMO & LR/SC instructions
+  logic amo_insn_dec;          // connects ID stage's (decoder's) output to LSU's input
+  logic lr_insn_dec;           // connects ID stage's (decoder's) output to LSU's input
+  logic sc_insn_dec;           // connects ID stage's (decoder's) output to LSU's input
+  logic atomic_misaligned_end; // connects ID stage's (controller's) output to LSU's input
 
   // Mux selector for vectored IRQ PC
   assign m_exc_vec_pc_mux_id = (mtvec_mode == 2'b0) ? 5'h0 : exc_cause;
@@ -769,9 +771,11 @@ module cv32e40px_core
       .data_load_event_ex_o(data_load_event_ex),  // to load store unit
 
       .data_misaligned_ex_o(data_misaligned_ex),  // to load store unit
-      .lsu_ready_ex_i(lsu_ready_ex),  // to be proragated to controller in order to store AMO result and unstall pipeline in AMO operations
+      .lsu_ready_ex_i(lsu_ready_ex),  // to be proragated to controller in order to store AMO result and unstall pipeline in RMW cycle
       .amo_insn_o(amo_insn_dec), // from decoder to LSU, signals AMO instruction
-      .amo_misaligned_end_o(amo_misaligned_end), // from controller to LSU, signals end of AMO misalignment procedure
+      .lr_insn_o(lr_insn_dec),   // from decoder to LSU, signals LR instruction
+      .sc_insn_o(sc_insn_dec),   // from decoder to LSU, signals SC instruction
+      .atomic_misaligned_end_o(atomic_misaligned_end), // from controller to LSU, signals end of AMO/LR/SC misalignment procedure
 
       .prepost_useincr_ex_o(useincr_addr_ex),
       .data_misaligned_i   (data_misaligned),
@@ -840,7 +844,7 @@ module cv32e40px_core
       .amo_write_phase_o(amo_write_phase_ex) // will pilot mux in EX and LSU
   );
 
-  assign amo_load_done = data_rvalid_i;  // LSU flags valid data read from memory
+  assign amo_load_done = data_rvalid_i;  // valid data read from memory
 
   /////////////////////////////////////////////////////
   //   _______  __  ____ _____  _    ____ _____      //
@@ -1041,7 +1045,9 @@ module cv32e40px_core
       .amo_write_phase_i(amo_write_phase_ex),  // for transaction request generation
       .amo_wdata_i(amo_wdata_ex),  // data for transaction
       .amo_insn_i(amo_insn_dec),  // from decoder, signals AMO instruction
-      .amo_misaligned_end_i(amo_misaligned_end),  // from controller, signals end of AMO misalignment procedure
+      .lr_insn_i(lr_insn_dec),    // from decoder, signals LR instruction
+      .sc_insn_i(sc_insn_dec),    // from decoder, signals SC instruction
+      .atomic_misaligned_end_i(atomic_misaligned_end),  // from controller, signals end of AMO/LR/SC misalignment procedure
 
       .data_rdata_ex_o  (lsu_rdata),
       .data_req_ex_i    (data_req_ex | amo_write_phase_ex),  // also forcing request in AMO's second cycle (ALU ex + store)

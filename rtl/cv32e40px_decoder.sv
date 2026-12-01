@@ -142,7 +142,9 @@ module cv32e40px_decoder
 
   // Atomic memory access
   output logic [5:0]  atop_o,
-  output logic        amo_insn_o,              // signals an internal RMW AMO instruction
+  output logic        amo_insn_o,              // signals an internal AMO instruction (starts RMW FSM for AMOs)
+  output logic        lr_insn_o,               // signals a valid LR.W instruction
+  output logic        sc_insn_o,               // signals a valid SC.W instruction
 
   // hwloop signals
   output logic [2:0]  hwlp_we_o,               // write enable for hwloop regs
@@ -264,6 +266,8 @@ module cv32e40px_decoder
 
     atop_o                         = 6'b000000;
     amo_insn_o                     = 1'b0;
+    lr_insn_o                      = 1'b0;
+    sc_insn_o                      = 1'b0;
 
     illegal_insn_o                 = 1'b0;
     ebrk_insn_o                    = 1'b0;
@@ -426,7 +430,7 @@ module cv32e40px_decoder
               3'b000: data_type_o = 2'b10; // Byte (Zabha)
               3'b001: data_type_o = 2'b01; // Halfword (Zabha)
               3'b010: data_type_o = 2'b00; // Word (Zaamo)
-              default: data_type_o = 2'b00;
+              default: illegal_insn_o = 1'b1;
             endcase
             rega_used_o       = 1'b1;
             regb_used_o       = 1'b1;
@@ -440,28 +444,40 @@ module cv32e40px_decoder
 
             unique case (instr_rdata_i[31:27])
 
-              AMO_LR: begin                             // to be handled by external memory controller
+              AMO_LR: begin                             // to be handled by external memory controller (obi_atop_resolver)
                 data_we_o = 1'b0;                       // no write in memory
                 regb_used_o = 1'b0;                     // rs2 not used in load-reserved
                 alu_op_a_mux_sel_o = OP_A_REGA_OR_FWD;  // rs1 for address
 
-                // LR supported for words only
-                if (instr_rdata_i[14:12] != 3'b010) illegal_insn_o = 1'b1;
-                // rs2 must be '0
-                if (instr_rdata_i[24:20] != 5'b00000) illegal_insn_o = 1'b1;
+                // LR supported for words only & rs2 must be '0
+                if ((instr_rdata_i[14:12] != 3'b010) || (instr_rdata_i[24:20] != 5'b00000)) begin
+                  illegal_insn_o = 1'b1;
+                  data_req       = 1'b0;
+                  regfile_mem_we = 1'b0;
+                end else begin
+                  lr_insn_o      = 1'b1;
+                end
               end
 
-              AMO_SC: begin                             // to be handled by external memory controller
+              AMO_SC: begin                             // to be handled by external memory controller (obi_atop_resolver)
                 data_we_o = 1'b1;                       // write in memory
                 alu_op_a_mux_sel_o = OP_A_REGA_OR_FWD;  // rs1 for address
                 alu_op_c_mux_sel_o = OP_C_REGB_OR_FWD;  // rs2 passed as ALU's C operand
 
                 // SC supported for words only
-                if (instr_rdata_i[14:12] != 3'b010) illegal_insn_o = 1'b1;
+                if (instr_rdata_i[14:12] != 3'b010) begin
+                  illegal_insn_o = 1'b1;
+                  data_req       = 1'b0;
+                  data_we_o      = 1'b0;
+                  regfile_mem_we = 1'b0;
+                end else begin
+                  sc_insn_o      = 1'b1;
+                end
               end
 
               AMO_SWAP, AMO_ADD, AMO_XOR, AMO_AND, AMO_OR, AMO_MIN, AMO_MAX, AMO_MINU, AMO_MAXU: begin // use core's ALU
-                // Zaamo and Zabha instructions should use lr.w & sc.w, their actual implementation hasn't been tested yet
+                // Zaamo read/write phases are remapped in lr.w/sc.w by the obi_atop_resolver external module
+                // Zabha read/write phases (to be tested...)
                 
                 amo_insn_o = 1'b1;  // starts controller's FSM RMW in ID stage
                 data_we_o  = 1'b0;  // FSM RMW always starts with a read

@@ -230,7 +230,9 @@ module cv32e40px_id_stage
     output logic       amo_write_phase_o,  // towards LSU/EX: activates second cycle (write)
 
     output logic amo_insn_o,  // signals AMO instruction to LSU
-    output logic amo_misaligned_end_o,  // signals end of AMO misalignment procedure to LSU (to deassert data_misaligned_o)
+    output logic lr_insn_o,   // signals LR instruction to LSU
+    output logic sc_insn_o,   // signals SC instruction to LSU
+    output logic atomic_misaligned_end_o,  // signals end of AMO/LR/SC misalignment procedure to LSU (to deassert data_misaligned_o)
 
     input logic lsu_ready_ex_i, // propagated directly to controller to store AMO result and unstall pipeline
 
@@ -551,8 +553,14 @@ module cv32e40px_id_stage
   logic amo_insn_dec;               // connects decoder and controller to start AMO FSM...
   assign amo_insn_o = amo_insn_dec; //... and will propagate to LSU
 
-  logic amo_misaligned_end;         // connects controller and LSU to avoid data requests
-  assign amo_misaligned_end_o = amo_misaligned_end;
+  logic lr_insn_dec;                // connects decoder and controller to check misalignments...
+  assign lr_insn_o = lr_insn_dec;   //... and will propagate to LSU
+
+  logic sc_insn_dec;                // connects decoder and controller to check misalignments...
+  assign sc_insn_o = sc_insn_dec;   //... and will propagate to LSU
+
+  logic atomic_misaligned_end;      // connects controller and LSU to avoid data requests
+  assign atomic_misaligned_end_o = atomic_misaligned_end;
 
   assign instr = instr_rdata_i;
 
@@ -1360,7 +1368,9 @@ module cv32e40px_id_stage
 
       // Atomic memory access
       .atop_o               (atop_id),
-      .amo_insn_o           (amo_insn_dec), // to controller, starts AMO FSM
+      .amo_insn_o           (amo_insn_dec), // to controller (starts AMO FSM) and LSU
+      .lr_insn_o            (lr_insn_dec),  // to controller and LSU
+      .sc_insn_o            (sc_insn_dec),  // to controller and LSU
 
       // hwloop signals
       .hwlp_we_o            (hwlp_we),
@@ -1428,10 +1438,12 @@ module cv32e40px_id_stage
       .hwlp_mask_o(hwlp_mask),
 
       // RV32A AMO instructions
-      .amo_insn_i       (amo_insn_dec),       // from decoder, starts AMO FSM
-      .amo_load_done_i  (amo_load_done_i),    // from core/LSU
-      .amo_write_phase_o(amo_write_phase_o),  // towards core/LSU
-      .amo_misaligned_end_o(amo_misaligned_end),  // towards core/LSU
+      .amo_insn_i             (amo_insn_dec),           // from decoder, starts AMO FSM
+      .lr_insn_i              (lr_insn_dec),            // from decoder
+      .sc_insn_i              (sc_insn_dec),            // from decoder
+      .amo_load_done_i        (amo_load_done_i),        // from core/LSU
+      .amo_write_phase_o      (amo_write_phase_o),      // towards core/LSU
+      .atomic_misaligned_end_o(atomic_misaligned_end),  // towards core/LSU
 
       // from IF/ID pipeline
       .instr_valid_i(instr_valid_i),
@@ -1780,8 +1792,8 @@ module cv32e40px_id_stage
 
       branch_in_ex_o         <= 1'b0;
 
-    end else if (data_misaligned_i && !amo_insn_dec) begin
-      // misaligned data access case, normal procedure must be ignored for Zaamo instructions (address-misaligned exception, instead) 
+    end else if (data_misaligned_i && !amo_insn_dec && !lr_insn_dec && !sc_insn_dec) begin
+      // misaligned data access case, normal procedure must be ignored for Zaamo & Zalrsc instructions (address-misaligned exceptions, instead) 
       if (ex_ready_i) begin  // misaligned access case, only unstall alu operands
 
         // if we are using post increments, then we have to use the
@@ -1890,7 +1902,7 @@ module cv32e40px_id_stage
         end
 
         branch_in_ex_o <= ctrl_transfer_insn_in_id == BRANCH_COND;
-      end else if (ex_ready_i || amo_misaligned_end) begin
+      end else if (ex_ready_i || atomic_misaligned_end) begin
         // EX stage is ready but we don't have a new instruction for it,
         // so we set all write enables to 0, but unstall the pipe
 
