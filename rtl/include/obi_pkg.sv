@@ -119,18 +119,18 @@ package obi_pkg;
   endfunction
 
   typedef enum atop_t {
-    ATOPLR   = 6'h22,
-    ATOPSC   = 6'h23,
-    AMOSWAP  = 6'h21,
-    AMOADD   = 6'h20,
-    AMOXOR   = 6'h24,
-    AMOAND   = 6'h2C,
-    AMOOR    = 6'h28,
-    AMOMIN   = 6'h30,
-    AMOMAX   = 6'h34,
-    AMOMINU  = 6'h38,
-    AMOMAXU  = 6'h3C,
-    ATOPNONE = 6'h0
+    ATOPLR   = 6'h22,  // 10 0010
+    ATOPSC   = 6'h23,  // 10 0011
+    AMOSWAP  = 6'h21,  // 10 0001
+    AMOADD   = 6'h20,  // 10 0000
+    AMOXOR   = 6'h24,  // 10 0100
+    AMOAND   = 6'h2C,  // 10 1100
+    AMOOR    = 6'h28,  // 10 1000
+    AMOMIN   = 6'h30,  // 11 0000
+    AMOMAX   = 6'h34,  // 11 0100
+    AMOMINU  = 6'h38,  // 11 1000
+    AMOMAXU  = 6'h3C,  // 11 1100
+    ATOPNONE = 6'h0    // 00 0000
   } obi_atop_e;
 
 endpackage
