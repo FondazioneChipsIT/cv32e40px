@@ -153,6 +153,7 @@ module cv32e40px_tracer
   bit                  trace_ex_wb_bypass = 0;
   bit                  trace_wb_retire = 0;
   bit                  trace_wb_delay_retire = 0;
+  bit                  trace_wb_free = 0;
 
   bit                  trace_ex_is_null = 1;
   bit                  trace_ex_delay_is_null = 1;
@@ -431,8 +432,11 @@ module cv32e40px_tracer
     // ----------------------------------------------
     // apu_rvalid_i for variable latency apu offloading
     // non apu instructions will always go to wb as fast as possible (i.e. next cycle)
+    // An APU result can come back while a load still waits in WB: the load keeps WB until it retires
+    trace_wb_free = trace_wb_is_null || clear_trace_wb || move_trace_wb_to_trace_wb_delay;
     if (!trace_ex_delay_is_null && eval_comb) begin
-      if (apu_rvalid_i || !trace_ex_delay.is_apu) begin
+      // apu_rvalid_i lasts one cycle, got_regs_write remembers it while the result waits for WB
+      if ((apu_rvalid_i || trace_ex_delay.got_regs_write || !trace_ex_delay.is_apu) && trace_wb_free) begin
         move_trace_ex_delay_to_trace_wb = 1;
         clear_trace_ex_delay            = 1;
       end
@@ -516,14 +520,17 @@ module cv32e40px_tracer
       if (wb_reg_we) begin
         `uvm_info(info_tag, $sformatf("WB: Reg WR %02d = 0x%08x", wb_reg_addr, wb_reg_wdata),
                   UVM_DEBUG);
+        // The LSU owns the WB port while a load waits there, a two-cycle APU result follows it
         if (!trace_ex_delay_is_null &&
             ((trace_ex_delay.is_load) ||
-             (trace_ex_delay.is_apu && apu_rvalid_i && !apu_singlecycle_i && !apu_multicycle_i)
+             (trace_ex_delay.is_apu && apu_rvalid_i && !apu_singlecycle_i && !apu_multicycle_i &&
+              (trace_wb_is_null || !trace_wb.is_load))
             )
            ) begin
           apply_reg_write(trace_ex_delay, wb_reg_addr, wb_reg_wdata);
           trace_ex_delay.got_regs_write = 1;
-        end else if (!trace_wb_is_null && !trace_wb.got_regs_write) begin
+        // A post-increment load writes rs1 in EX first, its rd still arrives here
+        end else if (!trace_wb_is_null && (!trace_wb.got_regs_write || trace_wb.is_load)) begin
           if (!trace_wb.is_load || (trace_wb.is_load && wb_valid)) begin
             apply_reg_write(trace_wb, wb_reg_addr, wb_reg_wdata);
             trace_wb.got_regs_write = 1;
