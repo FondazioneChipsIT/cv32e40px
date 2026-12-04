@@ -60,6 +60,9 @@ module cv32e40px_decoder
   output logic        ecall_insn_o,            // environment call (syscall) instruction encountered
   output logic        wfi_o       ,            // pipeline flush is requested
 
+  output logic        wrs_nto_o,               // RV32A Zawrs: wrs.nto decoded
+  output logic        wrs_sto_o,               // RV32A Zawrs: wrs.sto decoded
+
   output logic        fencei_insn_o,           // fence.i instruction
 
   output logic        rega_used_o,             // rs1 is used by current instruction
@@ -141,7 +144,10 @@ module cv32e40px_decoder
   output logic        data_load_event_o,       // data request is in the special event range
 
   // Atomic memory access
-  output logic [5:0] atop_o,
+  output logic [5:0]  atop_o,
+  output logic        amo_insn_o,              // signals an internal AMO instruction (starts RMW FSM for AMOs)
+  output logic        lr_insn_o,               // signals a valid LR.W instruction
+  output logic        sc_insn_o,               // signals a valid SC.W instruction
 
   // hwloop signals
   output logic [2:0]  hwlp_we_o,               // write enable for hwloop regs
@@ -151,6 +157,8 @@ module cv32e40px_decoder
 
   input  logic        debug_mode_i,            // processor is in debug mode
   input  logic        debug_wfi_no_sleep_i,    // do not let WFI cause sleep
+
+  input  logic        debug_wrs_no_sleep_i,    // RV32A Zawrs: disables sleep on WRS
 
   // jump/branches
   output logic [1:0]  ctrl_transfer_insn_in_dec_o,  // control transfer instruction without deassert
@@ -262,11 +270,17 @@ module cv32e40px_decoder
     data_load_event_o              = 1'b0;
 
     atop_o                         = 6'b000000;
+    amo_insn_o                     = 1'b0;
+    lr_insn_o                      = 1'b0;
+    sc_insn_o                      = 1'b0;
 
     illegal_insn_o                 = 1'b0;
     ebrk_insn_o                    = 1'b0;
     ecall_insn_o                   = 1'b0;
     wfi_o                          = 1'b0;
+
+    wrs_nto_o                      = 1'b0;
+    wrs_sto_o                      = 1'b0;
 
     fencei_insn_o                  = 1'b0;
 
@@ -408,44 +422,97 @@ module cv32e40px_decoder
         endcase
       end
 
+      ///////////////
+      //           //
+      //  ATOMICS  //
+      //           //
+      ///////////////
+
       OPCODE_AMO: begin
         if (A_EXTENSION) begin : decode_amo
-          if (instr_rdata_i[14:12] == 3'b010) begin // RV32A Extension (word)
+          // 000 = Byte (Zabha), 001 = Halfword (Zabha), 010 = Word (Zaamo)
+          if (instr_rdata_i[14:12] == 3'b010 || instr_rdata_i[14:12] == 3'b001 || instr_rdata_i[14:12] == 3'b000) begin
             data_req          = 1'b1;
-            data_type_o       = 2'b00;
+            // dynamic dimension decode
+            unique case (instr_rdata_i[14:12])
+              3'b000: data_type_o = 2'b10; // Byte (Zabha)
+              3'b001: data_type_o = 2'b01; // Halfword (Zabha)
+              3'b010: data_type_o = 2'b00; // Word (Zaamo)
+              default: illegal_insn_o = 1'b1;
+            endcase
             rega_used_o       = 1'b1;
             regb_used_o       = 1'b1;
             regfile_mem_we    = 1'b1;
             prepost_useincr_o = 1'b0; // only use alu_operand_a as address (not a+b)
-            alu_op_a_mux_sel_o = OP_A_REGA_OR_FWD;
 
-            data_sign_extension_o = 1'b1;
+            data_sign_extension_o = 2'b01;
 
             // Apply AMO instruction at `atop_o`.
             atop_o = {1'b1, instr_rdata_i[31:27]};
 
             unique case (instr_rdata_i[31:27])
-              AMO_LR: begin
-                data_we_o = 1'b0;
+
+              AMO_LR: begin                             // to be handled by external memory controller (obi_atop_resolver)
+                data_we_o = 1'b0;                       // no write in memory
+                regb_used_o = 1'b0;                     // rs2 not used in load-reserved
+                alu_op_a_mux_sel_o = OP_A_REGA_OR_FWD;  // rs1 for address
+
+                // LR supported for words only & rs2 must be '0
+                if ((instr_rdata_i[14:12] != 3'b010) || (instr_rdata_i[24:20] != 5'b00000)) begin
+                  illegal_insn_o = 1'b1;
+                  data_req       = 1'b0;
+                  regfile_mem_we = 1'b0;
+                end else begin
+                  lr_insn_o      = 1'b1;
+                end
               end
-              AMO_SC,
-              AMO_SWAP,
-              AMO_ADD,
-              AMO_XOR,
-              AMO_AND,
-              AMO_OR,
-              AMO_MIN,
-              AMO_MAX,
-              AMO_MINU,
-              AMO_MAXU: begin
-                data_we_o = 1'b1;
-                alu_op_c_mux_sel_o = OP_C_REGB_OR_FWD; // pass write data through ALU operand c
+
+              AMO_SC: begin                             // to be handled by external memory controller (obi_atop_resolver)
+                data_we_o = 1'b1;                       // write in memory
+                alu_op_a_mux_sel_o = OP_A_REGA_OR_FWD;  // rs1 for address
+                alu_op_c_mux_sel_o = OP_C_REGB_OR_FWD;  // rs2 passed as ALU's C operand
+
+                // SC supported for words only
+                if (instr_rdata_i[14:12] != 3'b010) begin
+                  illegal_insn_o = 1'b1;
+                  data_req       = 1'b0;
+                  data_we_o      = 1'b0;
+                  regfile_mem_we = 1'b0;
+                end else begin
+                  sc_insn_o      = 1'b1;
+                end
               end
-              default : illegal_insn_o = 1'b1;
+
+              AMO_SWAP, AMO_ADD, AMO_XOR, AMO_AND, AMO_OR, AMO_MIN, AMO_MAX, AMO_MINU, AMO_MAXU: begin // use core's ALU
+                // Zaamo read/write phases are remapped in lr.w/sc.w by the obi_atop_resolver external module
+                // Zabha read/write phases (to be tested...)
+                
+                amo_insn_o = 1'b1;  // starts controller's FSM RMW in ID stage
+                data_we_o  = 1'b0;  // FSM RMW always starts with a read
+
+                // ALU's next writing cycle
+                alu_op_a_mux_sel_o = OP_A_REGA_OR_FWD; // operand A replaced by forwarding FW_WB in AMO_EXE_WRITE
+                alu_op_b_mux_sel_o = OP_B_REGB_OR_FWD; // operand B takes rs2 from register file 
+                
+                // explicit mapping to ALU
+                unique case (instr_rdata_i[31:27])
+                  AMO_ADD:  alu_operator_o = ALU_ADD;
+                  AMO_XOR:  alu_operator_o = ALU_XOR;
+                  AMO_AND:  alu_operator_o = ALU_AND;
+                  AMO_OR:   alu_operator_o = ALU_OR;
+                  AMO_MIN:  alu_operator_o = ALU_MIN;
+                  AMO_MAX:  alu_operator_o = ALU_MAX;
+                  AMO_MINU: alu_operator_o = ALU_MINU;
+                  AMO_MAXU: alu_operator_o = ALU_MAXU;
+                  AMO_SWAP: ;                           // no specific ALU operation, LSU will directly use operand B (rs2)
+                  default:  illegal_insn_o = 1'b1;
+                endcase
+              end
+              default : illegal_insn_o = 1'b1;  // undefined funct5 string
             endcase
           end
           else begin
-            illegal_insn_o = 1'b1;
+            illegal_insn_o = 1'b1; // undefined funct3 string (neither word, halfword or byte)
           end
         end else begin : no_decode_amo
           illegal_insn_o = 1'b1;
@@ -2745,6 +2812,28 @@ module cv32e40px_decoder
                   alu_op_b_mux_sel_o = OP_B_IMM;
                   imm_b_mux_sel_o = IMMB_I;
                   alu_operator_o = ALU_ADD;
+                end
+              end
+
+              12'h00D:  // wrs.nto (RV32A Zawrs)
+              begin
+                wrs_nto_o = 1'b1;
+                if (debug_wrs_no_sleep_i) begin
+                  // treat as NOP in debug / single-step / cluster
+                  alu_op_b_mux_sel_o = OP_B_IMM;
+                  imm_b_mux_sel_o    = IMMB_I;
+                  alu_operator_o     = ALU_ADD;
+                end
+              end
+
+              12'h01D:  // wrs.sto (RV32A Zawrs)
+              begin
+                wrs_sto_o = 1'b1;
+                if (debug_wrs_no_sleep_i) begin
+                  // treat as NOP in debug / single-step / cluster
+                  alu_op_b_mux_sel_o = OP_B_IMM;
+                  imm_b_mux_sel_o    = IMMB_I;
+                  alu_operator_o     = ALU_ADD;
                 end
               end
 

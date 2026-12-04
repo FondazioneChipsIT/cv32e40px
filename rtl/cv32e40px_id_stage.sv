@@ -226,6 +226,16 @@ module cv32e40px_id_stage
 
     output logic data_misaligned_ex_o,
 
+    input  logic       amo_load_done_i,    // RV32A AMO feedback from LSU: load completed
+    output logic       amo_write_phase_o,  // towards LSU/EX: activates second cycle (write)
+
+    output logic amo_insn_o,  // signals AMO instruction to LSU
+    output logic lr_insn_o,   // signals LR instruction to LSU
+    output logic sc_insn_o,   // signals SC instruction to LSU
+    output logic atomic_misaligned_end_o,  // signals end of AMO/LR/SC misalignment procedure to LSU (to deassert data_misaligned_o)
+
+    input logic lsu_ready_ex_i, // propagated directly to controller to store AMO result and unstall pipeline
+
     output logic prepost_useincr_ex_o,
     input  logic data_misaligned_i,
     input  logic data_err_i,
@@ -289,7 +299,10 @@ module cv32e40px_id_stage
     output logic mhpmevent_pipe_stall_o,
 
     input logic        perf_imiss_i,
-    input logic [31:0] mcounteren_i
+    input logic [31:0] mcounteren_i,
+
+    // RV32A Zawrs
+    input logic rsv_valid_i  // to controller
 );
 
   // Source/Destination register instruction index
@@ -539,6 +552,23 @@ module cv32e40px_id_stage
   logic id_valid_q;
   logic minstret;
   logic perf_pipeline_stall;
+
+  logic amo_insn_dec;               // connects decoder and controller to start AMO FSM...
+  assign amo_insn_o = amo_insn_dec; //... and will propagate to LSU
+
+  logic lr_insn_dec;                // connects decoder and controller to check misalignments...
+  assign lr_insn_o = lr_insn_dec;   //... and will propagate to LSU
+
+  logic sc_insn_dec;                // connects decoder and controller to check misalignments...
+  assign sc_insn_o = sc_insn_dec;   //... and will propagate to LSU
+
+  logic atomic_misaligned_end;      // connects controller and LSU to avoid data requests
+  assign atomic_misaligned_end_o = atomic_misaligned_end;
+
+  // RV32A Zawrs: decoder <--> controller
+  logic wrs_nto_insn_dec;
+  logic wrs_sto_insn_dec;
+  logic debug_wrs_no_sleep;
 
   assign instr = instr_rdata_i;
 
@@ -1266,6 +1296,8 @@ module cv32e40px_id_stage
 
       .ecall_insn_o(ecall_insn_dec),
       .wfi_o       (wfi_insn_dec),
+      .wrs_nto_o   (wrs_nto_insn_dec),  // RV32A Zawrs: to controller
+      .wrs_sto_o   (wrs_sto_insn_dec),  // RV32A Zawrs: to controller
 
       .fencei_insn_o(fencei_insn_dec),
 
@@ -1345,7 +1377,10 @@ module cv32e40px_id_stage
       .data_load_event_o    (data_load_event_id),
 
       // Atomic memory access
-      .atop_o(atop_id),
+      .atop_o               (atop_id),
+      .amo_insn_o           (amo_insn_dec), // to controller (starts AMO FSM) and LSU
+      .lr_insn_o            (lr_insn_dec),  // to controller and LSU
+      .sc_insn_o            (sc_insn_dec),  // to controller and LSU
 
       // hwloop signals
       .hwlp_we_o            (hwlp_we),
@@ -1356,6 +1391,7 @@ module cv32e40px_id_stage
       // debug mode
       .debug_mode_i        (debug_mode_o),
       .debug_wfi_no_sleep_i(debug_wfi_no_sleep),
+      .debug_wrs_no_sleep_i(debug_wrs_no_sleep), // RV32A Zawrs
 
       // jump/branches
       .ctrl_transfer_insn_in_dec_o   (ctrl_transfer_insn_in_dec_o),
@@ -1406,11 +1442,21 @@ module cv32e40px_id_stage
 
 
       .wfi_i        (wfi_insn_dec),
+      .wrs_nto_i    (wrs_nto_insn_dec),  // RV32A Zawrs: from decoder
+      .wrs_sto_i    (wrs_sto_insn_dec),  // RV32A Zawrs: from decoder
       .ebrk_insn_i  (ebrk_insn_dec),
       .fencei_insn_i(fencei_insn_dec),
       .csr_status_i (csr_status),
 
       .hwlp_mask_o(hwlp_mask),
+
+      // RV32A AMO instructions
+      .amo_insn_i             (amo_insn_dec),           // from decoder, starts AMO FSM
+      .lr_insn_i              (lr_insn_dec),            // from decoder
+      .sc_insn_i              (sc_insn_dec),            // from decoder
+      .amo_load_done_i        (amo_load_done_i),        // from core/LSU
+      .amo_write_phase_o      (amo_write_phase_o),      // towards core/LSU
+      .atomic_misaligned_end_o(atomic_misaligned_end),  // towards core/LSU
 
       // from IF/ID pipeline
       .instr_valid_i(instr_valid_i),
@@ -1443,6 +1489,7 @@ module cv32e40px_id_stage
       .data_load_event_i(data_load_event_id),
       .data_err_i       (data_err_i),
       .data_err_ack_o   (data_err_ack_o),
+      .lsu_ready_ex_i   (lsu_ready_ex_i),  // for RV32A AMO instructions (AMO_EXE_WRITE state)
 
       // ALU
       .mult_multicycle_i(mult_multicycle_i),
@@ -1482,6 +1529,7 @@ module cv32e40px_id_stage
       .trigger_match_i       (trigger_match_i),
       .debug_p_elw_no_sleep_o(debug_p_elw_no_sleep_o),
       .debug_wfi_no_sleep_o  (debug_wfi_no_sleep),
+      .debug_wrs_no_sleep_o  (debug_wrs_no_sleep), // RV32A Zawrs
       .debug_havereset_o     (debug_havereset_o),
       .debug_running_o       (debug_running_o),
       .debug_halted_o        (debug_halted_o),
@@ -1546,7 +1594,10 @@ module cv32e40px_id_stage
       .wb_ready_i(wb_ready_i),
 
       // Performance Counters
-      .perf_pipeline_stall_o(perf_pipeline_stall)
+      .perf_pipeline_stall_o(perf_pipeline_stall),
+
+      // RV32A Zawrs
+      .rsv_valid_i(rsv_valid_i)
   );
 
 
@@ -1758,8 +1809,8 @@ module cv32e40px_id_stage
 
       branch_in_ex_o         <= 1'b0;
 
-    end else if (data_misaligned_i) begin
-      // misaligned data access case
+    end else if (data_misaligned_i && !amo_insn_dec && !lr_insn_dec && !sc_insn_dec) begin
+      // misaligned data access case, normal procedure must be ignored for Zaamo & Zalrsc instructions (address-misaligned exceptions, instead) 
       if (ex_ready_i) begin  // misaligned access case, only unstall alu operands
 
         // if we are using post increments, then we have to use the
@@ -1868,7 +1919,7 @@ module cv32e40px_id_stage
         end
 
         branch_in_ex_o <= ctrl_transfer_insn_in_id == BRANCH_COND;
-      end else if (ex_ready_i) begin
+      end else if (ex_ready_i || atomic_misaligned_end) begin
         // EX stage is ready but we don't have a new instruction for it,
         // so we set all write enables to 0, but unstall the pipe
 
@@ -1884,7 +1935,7 @@ module cv32e40px_id_stage
 
         apu_en_ex_o          <= 1'b0;
 
-        alu_operator_ex_o    <= ALU_SLTU;
+        // alu_operator_ex_o    <= ALU_SLTU;
 
         mult_en_ex_o         <= 1'b0;
 

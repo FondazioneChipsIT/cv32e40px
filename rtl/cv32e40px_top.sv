@@ -18,10 +18,19 @@
 //                                                                         //
 // Contributors: Pascal Gouedo, Dolphin Design <pascal.gouedo@dolphin.fr>  //
 //                                                                         //
-// Description:  Top level module of CV32E40P instantiating the Core and   //
-//               an optional CVFPU with its clock gating cell.             //
+// Description:  Top level module of CV32E40PX instantiating the Core      //
+//               and an optional CVFPU with its clock gating cell.         //
 //                                                                         //
 /////////////////////////////////////////////////////////////////////////////
+
+// ----- TIP FOR QUICK USAGE -----
+// When you launch the commands < make comp ... > and < make test ... >,
+// the makefiles look for the file name "cv32e40px_top.sv".
+// Instead of dealing with them, it's quicker and easier to just rename this file:
+// - "cv32e40px_top.sv" if you want to run any test that does not concern the Zalrsc extension
+//   (which means you don't need to instanciate the obi_atop_resolver);
+// - "cv32e40px_top_default.sv" if you are not interested in this top wrapper.
+// -------------------------------
 
 module cv32e40px_top
   import cv32e40px_core_v_xif_pkg::*;
@@ -33,7 +42,8 @@ module cv32e40px_top
     parameter FPU_ADDMUL_LAT = 0,  // Floating-Point ADDition/MULtiplication computing lane pipeline registers number
     parameter FPU_OTHERS_LAT = 0,  // Floating-Point COMParison/CONVersion computing lanes pipeline registers number
     parameter ZFINX = 0,  // Float-in-General Purpose registers
-    parameter NUM_MHPMCOUNTERS = 1
+    parameter NUM_MHPMCOUNTERS = 1,
+    parameter A_EXTENSION = 1  // RV32A extension (AMO instructions)
 ) (
     // Clock and Reset
     input logic clk_i,
@@ -65,6 +75,7 @@ module cv32e40px_top
     output logic [31:0] data_addr_o,
     output logic [31:0] data_wdata_o,
     input  logic [31:0] data_rdata_i,
+    output logic [ 5:0] data_atop_o,
 
     // CORE-V-XIF
     // Compressed interface
@@ -140,7 +151,8 @@ module cv32e40px_top
       .FPU_ADDMUL_LAT  (FPU_ADDMUL_LAT),
       .FPU_OTHERS_LAT  (FPU_OTHERS_LAT),
       .ZFINX           (ZFINX),
-      .NUM_MHPMCOUNTERS(NUM_MHPMCOUNTERS)
+      .NUM_MHPMCOUNTERS(NUM_MHPMCOUNTERS),
+      .A_EXTENSION     (A_EXTENSION)
   ) core_i (
       .clk_i (clk_i),
       .rst_ni(rst_ni),
@@ -168,6 +180,7 @@ module cv32e40px_top
       .data_addr_o  (data_addr_o),
       .data_wdata_o (data_wdata_o),
       .data_rdata_i (data_rdata_i),
+      .data_atop_o  (data_atop_o),
 
       .apu_busy_o    (apu_busy),
       .apu_req_o     (apu_req),

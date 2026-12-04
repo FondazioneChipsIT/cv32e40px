@@ -197,7 +197,10 @@ package cv32e40px_pkg;
     DBG_TAKEN_IF,
     DBG_FLUSH,
     DBG_WAIT_BRANCH,
-    DECODE_HWLOOP
+    DECODE_HWLOOP,
+    AMO_READ_WAIT, // RV32A, stall while waiting for rdata from memory
+    AMO_EXE_WRITE, // RV32A, ALU execution and writing in memory
+    LR_SC_WAIT     // RV32A, checking for address-misalignment during LR or SC
   } ctrl_state_e;
 
   // Debug FSM state encoding
@@ -716,7 +719,9 @@ package cv32e40px_pkg;
   parameter EXC_CAUSE_INSTR_FAULT = 5'h01;
   parameter EXC_CAUSE_ILLEGAL_INSN = 5'h02;
   parameter EXC_CAUSE_BREAKPOINT = 5'h03;
+  parameter EXC_CAUSE_LOAD_ADDR_MISALIGNED = 5'h04;       // for LR
   parameter EXC_CAUSE_LOAD_FAULT = 5'h05;
+  parameter EXC_CAUSE_STORE_AMO_ADDR_MISALIGNED = 5'h06;  // for SC and AMOs
   parameter EXC_CAUSE_STORE_FAULT = 5'h07;
   parameter EXC_CAUSE_ECALL_UMODE = 5'h08;
   parameter EXC_CAUSE_ECALL_MMODE = 5'h0B;

@@ -32,7 +32,9 @@ module cv32e40px_controller import cv32e40px_pkg::*;
 #(
   parameter COREV_CLUSTER = 0,
   parameter COREV_PULP    = 0,
-  parameter FPU           = 0
+  parameter FPU           = 0,
+  // RV32A Zawrs
+  parameter WRS_STO_TIMEOUT = 16  // clk cycles
 )
 (
   input  logic        clk,                        // Gated clock
@@ -62,6 +64,9 @@ module cv32e40px_controller import cv32e40px_pkg::*;
   input  logic        ebrk_insn_i,                // decoder encountered an ebreak instruction
   input  logic        fencei_insn_i,              // decoder encountered an fence.i instruction
   input  logic        csr_status_i,               // decoder encountered an csr status instruction
+
+  input  logic        wrs_nto_i,                  // decoder encounterd a wrs.nto instruction (RV32A Zawrs)
+  input  logic        wrs_sto_i,                  // decoder encounterd a wrs.sto instruction (RV32A Zawrs)
 
   output logic        hwlp_mask_o,                // prevent writes on the hwloop instructions in case interrupt are taken
 
@@ -98,6 +103,7 @@ module cv32e40px_controller import cv32e40px_pkg::*;
   input  logic        data_load_event_i,
   input  logic        data_err_i,
   output logic        data_err_ack_o,
+  input  logic        lsu_ready_ex_i,             // for AMO_EXEC_WRITE state
 
   // from ALU
   input  logic        mult_multicycle_i,          // multiplier is taken multiple cycles and uses op c as storage
@@ -142,6 +148,7 @@ module cv32e40px_controller import cv32e40px_pkg::*;
   input  logic         trigger_match_i,
   output logic         debug_p_elw_no_sleep_o,
   output logic         debug_wfi_no_sleep_o,
+  output logic         debug_wrs_no_sleep_o,  // towards decoder (RV32A Zawrs)
   output logic         debug_havereset_o,
   output logic         debug_running_o,
   output logic         debug_halted_o,
@@ -204,7 +211,18 @@ module cv32e40px_controller import cv32e40px_pkg::*;
   input  logic        wb_ready_i,                 // WB stage is ready
 
   // Performance Counters
-  output logic        perf_pipeline_stall_o       // stall due to cv.elw extra cycles
+  output logic        perf_pipeline_stall_o,       // stall due to cv.elw extra cycles
+
+  // RV32A AMO & LR/SC instructions handling
+  input  logic        amo_insn_i,              // from decoder: AMO instruction decoded in ID
+  input  logic        lr_insn_i,               // from decoder: LR instruction decoded in ID
+  input  logic        sc_insn_i,               // from decoder: SC instruction decoded in ID
+  input  logic        amo_load_done_i,         // from LSU: rdata ready
+  output logic        amo_write_phase_o,       // towards LSU/EX: start second cycle (ALU ex + store)
+  output logic        atomic_misaligned_end_o, // towards LSU: deasserts data_misaligned_o when exception is generated
+
+  // RV32A Zawrs
+  input  logic        rsv_valid_i              // = 1'b1 if reservation is valid
 );
 
   // FSM state encoding
@@ -247,6 +265,61 @@ module cv32e40px_controller import cv32e40px_pkg::*;
   // qualify wfi vs nosleep locally
   logic wfi_active;
 
+  // misalignement in AMO and LR/SC generates exception
+  logic atomic_misaligned_n, atomic_misaligned_q;
+  logic lr_misaligned_n, lr_misaligned_q;
+
+  // ----- RV32A Zawrs -----
+  localparam int unsigned WRS_CNT_W = $clog2(WRS_STO_TIMEOUT + 1);
+
+  logic                 wrs_active;
+  logic                 wrs_nto_sleep_q, wrs_nto_sleep_d;
+  logic                 wrs_sto_sleep_q, wrs_sto_sleep_d;
+  logic [WRS_CNT_W-1:0] wrs_sto_cnt_q;
+  logic                 wrs_sto_timeout;
+  logic                 wrs_wakeup;
+
+  // disable sleep in Debug, Single-Step, Trigger or PULP Cluster (where only cv.elw can sleep)
+  assign debug_wrs_no_sleep_o = debug_mode_q || debug_req_pending || debug_single_step_i || trigger_match_i || COREV_CLUSTER;
+  assign wrs_active           = (wrs_nto_i || wrs_sto_i) && ~debug_wrs_no_sleep_o;
+
+  // tracing sleep WRS and short-timeout counter on clk_ungated_i (also active at core gated)
+  always_comb begin
+    wrs_nto_sleep_d = wrs_nto_sleep_q;
+    wrs_sto_sleep_d = wrs_sto_sleep_q;
+
+    if ((ctrl_fsm_cs == FLUSH_WB) && (ctrl_fsm_ns == WAIT_SLEEP)) begin
+      wrs_nto_sleep_d = wrs_nto_i;
+      wrs_sto_sleep_d = wrs_sto_i;
+    end else if ((ctrl_fsm_cs == FIRST_FETCH) || (ctrl_fsm_cs == RESET)) begin
+      wrs_nto_sleep_d = 1'b0;
+      wrs_sto_sleep_d = 1'b0;
+    end
+  end
+
+  always_ff @(posedge clk_ungated_i, negedge rst_n) begin
+    if (!rst_n) begin
+      wrs_nto_sleep_q <= 1'b0;
+      wrs_sto_sleep_q <= 1'b0;
+      wrs_sto_cnt_q   <= '0;
+    end else begin
+      wrs_nto_sleep_q <= wrs_nto_sleep_d;
+      wrs_sto_sleep_q <= wrs_sto_sleep_d;
+
+      if (wrs_sto_sleep_q && (ctrl_fsm_cs == SLEEP)) begin
+        if (!wrs_sto_timeout) begin
+          wrs_sto_cnt_q <= wrs_sto_cnt_q + 1'b1;
+        end
+      end else begin
+        wrs_sto_cnt_q <= '0;
+      end
+    end
+  end
+
+  assign wrs_sto_timeout   = wrs_sto_sleep_q && (wrs_sto_cnt_q == WRS_CNT_W'(WRS_STO_TIMEOUT));
+  assign wrs_wakeup        = (wrs_nto_sleep_q || wrs_sto_sleep_q) && (!rsv_valid_i || wrs_sto_timeout);
+
+  // -----------------------
 
   ////////////////////////////////////////////////////////////////////////////////////////////
   //   ____ ___  ____  _____    ____ ___  _   _ _____ ____   ___  _     _     _____ ____    //
@@ -333,6 +406,12 @@ module cv32e40px_controller import cv32e40px_pkg::*;
 
     x_branch_or_async_taken_o = 1'b0;
     x_control_illegal_reset_o = 1'b0;
+    
+    amo_write_phase_o = 1'b0;  // RV32A AMO instructions
+
+    atomic_misaligned_n = atomic_misaligned_q;  // misalignement during AMO or LR/SC instr
+    lr_misaligned_n = lr_misaligned_q;          // 1'b1 if misalignment was caused by LR (vs SC/AMO)
+    atomic_misaligned_end_o = 1'b0;             // AMO/LR/SC misalignment procedure finished
 
     unique case (ctrl_fsm_cs)
       // We were just reset, wait for fetch_enable
@@ -435,6 +514,9 @@ module cv32e40px_controller import cv32e40px_pkg::*;
 
       DECODE:
       begin
+
+          // reset these flag unconditionally when back to DECODE from FLUSH_WB
+          atomic_misaligned_end_o = 1'b0;
 
           if (branch_taken_ex_i)
           begin //taken branch
@@ -586,25 +668,32 @@ module cv32e40px_controller import cv32e40px_pkg::*;
                     wfi_active: begin
                       halt_if_o     = 1'b1;
                       halt_id_o     = 1'b0;
-                      ctrl_fsm_ns           = id_ready_i ? FLUSH_EX : DECODE;
+                      ctrl_fsm_ns   = id_ready_i ? FLUSH_EX : DECODE;
+                    end
+
+                    wrs_active: begin
+                      // RV32A Zawrs
+                      halt_if_o     = 1'b1;
+                      halt_id_o     = 1'b0;
+                      ctrl_fsm_ns   = id_ready_i ? FLUSH_EX : DECODE;
                     end
 
                     ecall_insn_i: begin
                       halt_if_o     = 1'b1;
                       halt_id_o     = 1'b0;
-                      ctrl_fsm_ns           = id_ready_i ? FLUSH_EX : DECODE;
+                      ctrl_fsm_ns   = id_ready_i ? FLUSH_EX : DECODE;
                     end
 
                     fencei_insn_i: begin
                       halt_if_o     = 1'b1;
                       halt_id_o     = 1'b0;
-                      ctrl_fsm_ns           = id_ready_i ? FLUSH_EX : DECODE;
+                      ctrl_fsm_ns   = id_ready_i ? FLUSH_EX : DECODE;
                     end
 
                     mret_insn_i | uret_insn_i | dret_insn_i: begin
                       halt_if_o     = 1'b1;
                       halt_id_o     = 1'b0;
-                      ctrl_fsm_ns           = id_ready_i ? FLUSH_EX : DECODE;
+                      ctrl_fsm_ns   = id_ready_i ? FLUSH_EX : DECODE;
                     end
 
                     csr_status_i: begin
@@ -625,6 +714,20 @@ module cv32e40px_controller import cv32e40px_pkg::*;
                     data_load_event_i: begin
                       ctrl_fsm_ns   = id_ready_i ? ELW_EXE : DECODE;
                       halt_if_o     = 1'b1;
+                    end
+
+                    amo_insn_i: begin
+                      // RMW (Read-Modify-Write) cycle starts by waiting for load
+                      ctrl_fsm_ns   = id_ready_i ? AMO_READ_WAIT : DECODE;
+                      halt_if_o     = 1'b1;
+                      halt_id_o     = 1'b0;
+                    end
+
+                    lr_insn_i | sc_insn_i: begin
+                      // Single-phase atomic transaction: check alignment in EX before granting
+                      ctrl_fsm_ns   = id_ready_i ? LR_SC_WAIT : DECODE;
+                      halt_if_o     = 1'b1;
+                      halt_id_o     = 1'b0;
                     end
 
                     default: begin
@@ -1038,7 +1141,19 @@ module cv32e40px_controller import cv32e40px_pkg::*;
 
         ctrl_fsm_ns = DECODE;
 
-        if(data_err_q) begin
+        if (atomic_misaligned_q) begin
+          // exception for AMO or LR/SC address misalignment
+          pc_mux_o                 = PC_EXCEPTION;
+          pc_set_o                 = 1'b1;
+          trap_addr_mux_o          = TRAP_MACHINE;
+          exc_pc_mux_o             = EXC_PC_EXCEPTION;
+          exc_cause_o              = lr_misaligned_q ? EXC_CAUSE_LOAD_ADDR_MISALIGNED : EXC_CAUSE_STORE_AMO_ADDR_MISALIGNED;
+          atomic_misaligned_n      = 1'b0; // flag reset
+          lr_misaligned_n          = 1'b0; // flag reset
+          atomic_misaligned_end_o  = 1'b1; // to ID-stage and LSU 
+
+        end
+        else if(data_err_q) begin
             //PMP data_error
             pc_mux_o              = PC_EXCEPTION;
             pc_set_o              = 1'b1;
@@ -1079,6 +1194,7 @@ module cv32e40px_controller import cv32e40px_pkg::*;
                   if (debug_single_step_i && ~debug_mode_q)
                       ctrl_fsm_ns = DBG_TAKEN_IF;
               end
+
               ecall_insn_i: begin
                   //ecall
                   pc_mux_o              = PC_EXCEPTION;
@@ -1094,10 +1210,12 @@ module cv32e40px_controller import cv32e40px_pkg::*;
                  csr_restore_mret_id_o =  !debug_mode_q;
                  ctrl_fsm_ns           = XRET_JUMP;
               end
+
               uret_insn_i: begin
                  csr_restore_uret_id_o =  !debug_mode_q;
                  ctrl_fsm_ns           = XRET_JUMP;
               end
+
               dret_insn_i: begin
                   csr_restore_dret_id_o = 1'b1;
                   ctrl_fsm_ns           = XRET_JUMP;
@@ -1119,6 +1237,24 @@ module cv32e40px_controller import cv32e40px_pkg::*;
                     ctrl_fsm_ns = WAIT_SLEEP;
                   end
               end
+
+              wrs_nto_i | wrs_sto_i: begin
+                // RV32A Zawrs
+                if (debug_req_pending) begin
+                  ctrl_fsm_ns          = DBG_TAKEN_IF;
+                  debug_force_wakeup_n = 1'b1;
+                end else if (debug_wrs_no_sleep_o || !rsv_valid_i || irq_wu_ctrl_i) begin
+                  // reservation not valid already or IRQ pending already: completes immediately as NOP
+                  if (debug_single_step_i && ~debug_mode_q) begin
+                    ctrl_fsm_ns = DBG_TAKEN_IF;
+                  end else begin
+                    ctrl_fsm_ns = DECODE;
+                  end
+                end else begin
+                  ctrl_fsm_ns = WAIT_SLEEP;
+                end
+              end
+
               fencei_insn_i: begin
                   // we just jump to instruction after the fence.i since that
                   // forces the instruction cache to refetch
@@ -1271,6 +1407,71 @@ module cv32e40px_controller import cv32e40px_pkg::*;
       end
       // Debug end
 
+      AMO_READ_WAIT:
+      begin
+        is_decoding_o = 1'b0;
+        
+        // stalls injection of new instructions
+        halt_if_o   = 1'b1;
+        halt_id_o   = 1'b1;
+
+        amo_write_phase_o = 1'b0; // still in reading phase
+
+        // waiting for LSU/bus to complete read transaction, unless data misalignment
+        if (data_misaligned_i) begin
+          csr_save_ex_o     = 1'b1;
+          csr_save_cause_o  = 1'b1;
+          csr_cause_o       = {1'b0, EXC_CAUSE_STORE_AMO_ADDR_MISALIGNED};
+          atomic_misaligned_n  = 1'b1;  // tells FLUSH_WB to assert the exception
+          ctrl_fsm_ns       = FLUSH_WB;
+        end else if (amo_load_done_i) begin
+          ctrl_fsm_ns = AMO_EXE_WRITE;
+        end else begin
+          ctrl_fsm_ns = AMO_READ_WAIT;
+        end
+      end
+
+      AMO_EXE_WRITE:
+      begin
+        is_decoding_o = 1'b0;
+        
+        // stalls upper pipeline stages (IF, ID)
+        halt_if_o   = 1'b1;
+        halt_id_o   = 1'b1;
+        
+        // signals to EX stage and LSU that it is computing and writing
+        amo_write_phase_o = 1'b1;
+
+        // waiting for LSU to accept the asynchronous Store (not ex_valid_i, in AMO the pipeline flow is not followed)
+        if (lsu_ready_ex_i) begin
+          ctrl_fsm_ns = DECODE; // atomic cycle completed, unstalls pipeline
+        end else begin
+          ctrl_fsm_ns = AMO_EXE_WRITE;
+        end
+      end
+
+      LR_SC_WAIT:
+      begin
+        is_decoding_o = 1'b0;
+
+        // stalls injection of new instructions while checking alignment / waiting for OBI grant
+        halt_if_o     = 1'b1;
+        halt_id_o     = 1'b1;
+
+        if (data_misaligned_i) begin
+          csr_save_ex_o        = 1'b1;
+          csr_save_cause_o     = 1'b1;
+          csr_cause_o          = {1'b0, sc_insn_i ? EXC_CAUSE_STORE_AMO_ADDR_MISALIGNED : EXC_CAUSE_LOAD_ADDR_MISALIGNED};
+          atomic_misaligned_n  = 1'b1;       // tells FLUSH_WB to assert the exception
+          lr_misaligned_n      = lr_insn_i;  // selects LOAD vs STORE_AMO cause in FLUSH_WB
+          ctrl_fsm_ns          = FLUSH_WB;
+        end else if (lsu_ready_ex_i) begin
+          ctrl_fsm_ns          = DECODE;     // OBI request accepted, unstall pipeline
+        end else begin
+          ctrl_fsm_ns          = LR_SC_WAIT;
+        end
+      end
+
       default: begin
         is_decoding_o = 1'b0;
         instr_req_o = 1'b0;
@@ -1399,9 +1600,8 @@ endgenerate
     end
   end
 
-
-  // stall because of misaligned data access
-  assign misaligned_stall_o = data_misaligned_i;
+  // stall because of misaligned data access (suppressed in case of AMOs and LR/SC instructions)
+  assign misaligned_stall_o = data_misaligned_i && !amo_insn_i && !lr_insn_i && !sc_insn_i;
 
   // APU dependency stalls (data hazards)
   assign apu_stall_o = apu_read_dep_i | (apu_write_dep_i & ~apu_en_i);
@@ -1436,13 +1636,19 @@ endgenerate
        operand_c_fw_mux_sel_o = SEL_FW_EX;
     end
 
-    // for misaligned memory accesses
-    if (data_misaligned_i)
+    // for misaligned memory accesses (avoided in case of AMOs and LR/SC instructions)
+    if (data_misaligned_i && !amo_insn_i && !lr_insn_i && !sc_insn_i)
     begin
       operand_a_fw_mux_sel_o  = SEL_FW_EX;
       operand_b_fw_mux_sel_o  = SEL_REGFILE;
     end else if (mult_multicycle_i) begin
       operand_c_fw_mux_sel_o  = SEL_FW_EX;
+    end
+
+    // RV32A AMO instructions: forwarding rdata back to ALU
+    if (ctrl_fsm_cs == AMO_EXE_WRITE) begin
+      // forces ALU's operand A to take the value from WB (previously read data)
+      operand_a_fw_mux_sel_o  = SEL_FW_WB;
     end
   end
 
@@ -1460,6 +1666,9 @@ endgenerate
 
       debug_req_entry_q  <= 1'b0;
       debug_force_wakeup_q <= 1'b0;
+
+      atomic_misaligned_q <= 1'b0;
+      lr_misaligned_q     <= 1'b0;
     end
     else
     begin
@@ -1476,11 +1685,14 @@ endgenerate
 
       debug_req_entry_q  <= debug_req_entry_n;
       debug_force_wakeup_q <= debug_force_wakeup_n;
+
+      atomic_misaligned_q <= atomic_misaligned_n;
+      lr_misaligned_q     <= lr_misaligned_n;
     end
   end
 
   // wakeup from sleep conditions
-  assign wake_from_sleep_o = irq_wu_ctrl_i || debug_req_pending || debug_mode_q;
+  assign wake_from_sleep_o = irq_wu_ctrl_i || debug_req_pending || debug_mode_q || wrs_wakeup;
 
   // debug mode
   assign debug_mode_o = debug_mode_q;
