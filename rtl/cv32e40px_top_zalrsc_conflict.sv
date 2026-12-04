@@ -160,6 +160,9 @@ module cv32e40px_top
   logic [31:0] data_rdata_core;
   logic [ 5:0] data_atop_core;
 
+  // direct connection between core and obi_atop_resolver (NOT part of the OBI bus)
+  logic        rsv_valid;
+
   // --------------------------------------------------------
   // Instantiate the Core
   // --------------------------------------------------------
@@ -202,6 +205,9 @@ module cv32e40px_top
       .data_wdata_o (data_wdata_core),
       .data_rdata_i (data_rdata_core),
       .data_atop_o  (data_atop_core),
+
+      // Zawrs: directly connected to obi_atop_resolver, NOT part of the OBI bus
+      .rsv_valid_i  (rsv_valid),
 
       .apu_busy_o    (apu_busy),
       .apu_req_o     (apu_req),
@@ -533,7 +539,8 @@ module cv32e40px_top
       .LrScEnable               (1'b1),
       .RegisterAmo              (1'b0),
       .NumTxns                  (3),
-      .LRSC_ONLY                (1'b1)  // AMO operations handled by core, atop_resolver coverts their memory accesses in LR and SC
+      .LRSC_ONLY                (1'b1),  // AMO operations handled by core, atop_resolver coverts their memory accesses in LR and SC
+      .CoreAid                  (1'b0)
     ) obi_atop_resolver_i (
       .clk_i         (clk_i),
       .rst_ni        (rst_ni),
@@ -541,7 +548,8 @@ module cv32e40px_top
       .sbr_port_req_i(sbr_port_req),
       .sbr_port_rsp_o(sbr_port_rsp),
       .mgr_port_req_o(mgr_port_req),
-      .mgr_port_rsp_i(mgr_port_rsp)
+      .mgr_port_rsp_i(mgr_port_rsp),
+      .rsv_valid_o   (rsv_valid)  // Zawrs: directly connected to core, NOT part of the OBI bus
     );
 
   generate

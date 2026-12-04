@@ -32,7 +32,9 @@ module cv32e40px_controller import cv32e40px_pkg::*;
 #(
   parameter COREV_CLUSTER = 0,
   parameter COREV_PULP    = 0,
-  parameter FPU           = 0
+  parameter FPU           = 0,
+  // RV32A Zawrs
+  parameter WRS_STO_TIMEOUT = 16  // clk cycles
 )
 (
   input  logic        clk,                        // Gated clock
@@ -62,6 +64,9 @@ module cv32e40px_controller import cv32e40px_pkg::*;
   input  logic        ebrk_insn_i,                // decoder encountered an ebreak instruction
   input  logic        fencei_insn_i,              // decoder encountered an fence.i instruction
   input  logic        csr_status_i,               // decoder encountered an csr status instruction
+
+  input  logic        wrs_nto_i,                  // decoder encounterd a wrs.nto instruction (RV32A Zawrs)
+  input  logic        wrs_sto_i,                  // decoder encounterd a wrs.sto instruction (RV32A Zawrs)
 
   output logic        hwlp_mask_o,                // prevent writes on the hwloop instructions in case interrupt are taken
 
@@ -143,6 +148,7 @@ module cv32e40px_controller import cv32e40px_pkg::*;
   input  logic         trigger_match_i,
   output logic         debug_p_elw_no_sleep_o,
   output logic         debug_wfi_no_sleep_o,
+  output logic         debug_wrs_no_sleep_o,  // towards decoder (RV32A Zawrs)
   output logic         debug_havereset_o,
   output logic         debug_running_o,
   output logic         debug_halted_o,
@@ -213,7 +219,10 @@ module cv32e40px_controller import cv32e40px_pkg::*;
   input  logic        sc_insn_i,               // from decoder: SC instruction decoded in ID
   input  logic        amo_load_done_i,         // from LSU: rdata ready
   output logic        amo_write_phase_o,       // towards LSU/EX: start second cycle (ALU ex + store)
-  output logic        atomic_misaligned_end_o  // towards LSU: deasserts data_misaligned_o when exception is generated
+  output logic        atomic_misaligned_end_o, // towards LSU: deasserts data_misaligned_o when exception is generated
+
+  // RV32A Zawrs
+  input  logic        rsv_valid_i              // = 1'b1 if reservation is valid
 );
 
   // FSM state encoding
@@ -259,6 +268,58 @@ module cv32e40px_controller import cv32e40px_pkg::*;
   // misalignement in AMO and LR/SC generates exception
   logic atomic_misaligned_n, atomic_misaligned_q;
   logic lr_misaligned_n, lr_misaligned_q;
+
+  // ----- RV32A Zawrs -----
+  localparam int unsigned WRS_CNT_W = $clog2(WRS_STO_TIMEOUT + 1);
+
+  logic                 wrs_active;
+  logic                 wrs_nto_sleep_q, wrs_nto_sleep_d;
+  logic                 wrs_sto_sleep_q, wrs_sto_sleep_d;
+  logic [WRS_CNT_W-1:0] wrs_sto_cnt_q;
+  logic                 wrs_sto_timeout;
+  logic                 wrs_wakeup;
+
+  // disable sleep in Debug, Single-Step, Trigger or PULP Cluster (where only cv.elw can sleep)
+  assign debug_wrs_no_sleep_o = debug_mode_q || debug_req_pending || debug_single_step_i || trigger_match_i || COREV_CLUSTER;
+  assign wrs_active           = (wrs_nto_i || wrs_sto_i) && ~debug_wrs_no_sleep_o;
+
+  // tracing sleep WRS and short-timeout counter on clk_ungated_i (also active at core gated)
+  always_comb begin
+    wrs_nto_sleep_d = wrs_nto_sleep_q;
+    wrs_sto_sleep_d = wrs_sto_sleep_q;
+
+    if ((ctrl_fsm_cs == FLUSH_WB) && (ctrl_fsm_ns == WAIT_SLEEP)) begin
+      wrs_nto_sleep_d = wrs_nto_i;
+      wrs_sto_sleep_d = wrs_sto_i;
+    end else if ((ctrl_fsm_cs == FIRST_FETCH) || (ctrl_fsm_cs == RESET)) begin
+      wrs_nto_sleep_d = 1'b0;
+      wrs_sto_sleep_d = 1'b0;
+    end
+  end
+
+  always_ff @(posedge clk_ungated_i, negedge rst_n) begin
+    if (!rst_n) begin
+      wrs_nto_sleep_q <= 1'b0;
+      wrs_sto_sleep_q <= 1'b0;
+      wrs_sto_cnt_q   <= '0;
+    end else begin
+      wrs_nto_sleep_q <= wrs_nto_sleep_d;
+      wrs_sto_sleep_q <= wrs_sto_sleep_d;
+
+      if (wrs_sto_sleep_q && (ctrl_fsm_cs == SLEEP)) begin
+        if (!wrs_sto_timeout) begin
+          wrs_sto_cnt_q <= wrs_sto_cnt_q + 1'b1;
+        end
+      end else begin
+        wrs_sto_cnt_q <= '0;
+      end
+    end
+  end
+
+  assign wrs_sto_timeout   = wrs_sto_sleep_q && (wrs_sto_cnt_q == WRS_CNT_W'(WRS_STO_TIMEOUT));
+  assign wrs_wakeup        = (wrs_nto_sleep_q || wrs_sto_sleep_q) && (!rsv_valid_i || wrs_sto_timeout);
+
+  // -----------------------
 
   ////////////////////////////////////////////////////////////////////////////////////////////
   //   ____ ___  ____  _____    ____ ___  _   _ _____ ____   ___  _     _     _____ ____    //
@@ -607,25 +668,32 @@ module cv32e40px_controller import cv32e40px_pkg::*;
                     wfi_active: begin
                       halt_if_o     = 1'b1;
                       halt_id_o     = 1'b0;
-                      ctrl_fsm_ns           = id_ready_i ? FLUSH_EX : DECODE;
+                      ctrl_fsm_ns   = id_ready_i ? FLUSH_EX : DECODE;
+                    end
+
+                    wrs_active: begin
+                      // RV32A Zawrs
+                      halt_if_o     = 1'b1;
+                      halt_id_o     = 1'b0;
+                      ctrl_fsm_ns   = id_ready_i ? FLUSH_EX : DECODE;
                     end
 
                     ecall_insn_i: begin
                       halt_if_o     = 1'b1;
                       halt_id_o     = 1'b0;
-                      ctrl_fsm_ns           = id_ready_i ? FLUSH_EX : DECODE;
+                      ctrl_fsm_ns   = id_ready_i ? FLUSH_EX : DECODE;
                     end
 
                     fencei_insn_i: begin
                       halt_if_o     = 1'b1;
                       halt_id_o     = 1'b0;
-                      ctrl_fsm_ns           = id_ready_i ? FLUSH_EX : DECODE;
+                      ctrl_fsm_ns   = id_ready_i ? FLUSH_EX : DECODE;
                     end
 
                     mret_insn_i | uret_insn_i | dret_insn_i: begin
                       halt_if_o     = 1'b1;
                       halt_id_o     = 1'b0;
-                      ctrl_fsm_ns           = id_ready_i ? FLUSH_EX : DECODE;
+                      ctrl_fsm_ns   = id_ready_i ? FLUSH_EX : DECODE;
                     end
 
                     csr_status_i: begin
@@ -1126,6 +1194,7 @@ module cv32e40px_controller import cv32e40px_pkg::*;
                   if (debug_single_step_i && ~debug_mode_q)
                       ctrl_fsm_ns = DBG_TAKEN_IF;
               end
+
               ecall_insn_i: begin
                   //ecall
                   pc_mux_o              = PC_EXCEPTION;
@@ -1141,10 +1210,12 @@ module cv32e40px_controller import cv32e40px_pkg::*;
                  csr_restore_mret_id_o =  !debug_mode_q;
                  ctrl_fsm_ns           = XRET_JUMP;
               end
+
               uret_insn_i: begin
                  csr_restore_uret_id_o =  !debug_mode_q;
                  ctrl_fsm_ns           = XRET_JUMP;
               end
+
               dret_insn_i: begin
                   csr_restore_dret_id_o = 1'b1;
                   ctrl_fsm_ns           = XRET_JUMP;
@@ -1166,6 +1237,24 @@ module cv32e40px_controller import cv32e40px_pkg::*;
                     ctrl_fsm_ns = WAIT_SLEEP;
                   end
               end
+
+              wrs_nto_i | wrs_sto_i: begin
+                // RV32A Zawrs
+                if (debug_req_pending) begin
+                  ctrl_fsm_ns          = DBG_TAKEN_IF;
+                  debug_force_wakeup_n = 1'b1;
+                end else if (debug_wrs_no_sleep_o || !rsv_valid_i || irq_wu_ctrl_i) begin
+                  // reservation not valid already or IRQ pending already: completes immediately as NOP
+                  if (debug_single_step_i && ~debug_mode_q) begin
+                    ctrl_fsm_ns = DBG_TAKEN_IF;
+                  end else begin
+                    ctrl_fsm_ns = DECODE;
+                  end
+                end else begin
+                  ctrl_fsm_ns = WAIT_SLEEP;
+                end
+              end
+
               fencei_insn_i: begin
                   // we just jump to instruction after the fence.i since that
                   // forces the instruction cache to refetch
@@ -1603,7 +1692,7 @@ endgenerate
   end
 
   // wakeup from sleep conditions
-  assign wake_from_sleep_o = irq_wu_ctrl_i || debug_req_pending || debug_mode_q;
+  assign wake_from_sleep_o = irq_wu_ctrl_i || debug_req_pending || debug_mode_q || wrs_wakeup;
 
   // debug mode
   assign debug_mode_o = debug_mode_q;

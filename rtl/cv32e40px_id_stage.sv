@@ -299,7 +299,10 @@ module cv32e40px_id_stage
     output logic mhpmevent_pipe_stall_o,
 
     input logic        perf_imiss_i,
-    input logic [31:0] mcounteren_i
+    input logic [31:0] mcounteren_i,
+
+    // RV32A Zawrs
+    input logic rsv_valid_i  // to controller
 );
 
   // Source/Destination register instruction index
@@ -561,6 +564,11 @@ module cv32e40px_id_stage
 
   logic atomic_misaligned_end;      // connects controller and LSU to avoid data requests
   assign atomic_misaligned_end_o = atomic_misaligned_end;
+
+  // RV32A Zawrs: decoder <--> controller
+  logic wrs_nto_insn_dec;
+  logic wrs_sto_insn_dec;
+  logic debug_wrs_no_sleep;
 
   assign instr = instr_rdata_i;
 
@@ -1288,6 +1296,8 @@ module cv32e40px_id_stage
 
       .ecall_insn_o(ecall_insn_dec),
       .wfi_o       (wfi_insn_dec),
+      .wrs_nto_o   (wrs_nto_insn_dec),  // RV32A Zawrs: to controller
+      .wrs_sto_o   (wrs_sto_insn_dec),  // RV32A Zawrs: to controller
 
       .fencei_insn_o(fencei_insn_dec),
 
@@ -1381,6 +1391,7 @@ module cv32e40px_id_stage
       // debug mode
       .debug_mode_i        (debug_mode_o),
       .debug_wfi_no_sleep_i(debug_wfi_no_sleep),
+      .debug_wrs_no_sleep_i(debug_wrs_no_sleep), // RV32A Zawrs
 
       // jump/branches
       .ctrl_transfer_insn_in_dec_o   (ctrl_transfer_insn_in_dec_o),
@@ -1431,6 +1442,8 @@ module cv32e40px_id_stage
 
 
       .wfi_i        (wfi_insn_dec),
+      .wrs_nto_i    (wrs_nto_insn_dec),  // RV32A Zawrs: from decoder
+      .wrs_sto_i    (wrs_sto_insn_dec),  // RV32A Zawrs: from decoder
       .ebrk_insn_i  (ebrk_insn_dec),
       .fencei_insn_i(fencei_insn_dec),
       .csr_status_i (csr_status),
@@ -1516,6 +1529,7 @@ module cv32e40px_id_stage
       .trigger_match_i       (trigger_match_i),
       .debug_p_elw_no_sleep_o(debug_p_elw_no_sleep_o),
       .debug_wfi_no_sleep_o  (debug_wfi_no_sleep),
+      .debug_wrs_no_sleep_o  (debug_wrs_no_sleep), // RV32A Zawrs
       .debug_havereset_o     (debug_havereset_o),
       .debug_running_o       (debug_running_o),
       .debug_halted_o        (debug_halted_o),
@@ -1580,7 +1594,10 @@ module cv32e40px_id_stage
       .wb_ready_i(wb_ready_i),
 
       // Performance Counters
-      .perf_pipeline_stall_o(perf_pipeline_stall)
+      .perf_pipeline_stall_o(perf_pipeline_stall),
+
+      // RV32A Zawrs
+      .rsv_valid_i(rsv_valid_i)
   );
 
 

@@ -74,6 +74,9 @@ module cv32e40px_core
     input  logic [31:0] data_rdata_i,
     output logic [ 5:0] data_atop_o,  // OBI interface standard for atomic instructions
 
+    // RV32A Zawrs: flag from external memory controller (obi_atop_resolver) to core's controller
+    input  logic        rsv_valid_i,
+
     // CVFPU interface
     output logic                              apu_busy_o,
     // handshake signals
@@ -841,7 +844,10 @@ module cv32e40px_core
 
       // RV32A AMO
       .amo_load_done_i  (amo_load_done),
-      .amo_write_phase_o(amo_write_phase_ex) // will pilot mux in EX and LSU
+      .amo_write_phase_o(amo_write_phase_ex), // will pilot mux in EX and LSU
+
+      // RV32A Zawrs
+      .rsv_valid_i (rsv_valid_i) // will propagate to controller
   );
 
   assign amo_load_done = data_rvalid_i;  // valid data read from memory

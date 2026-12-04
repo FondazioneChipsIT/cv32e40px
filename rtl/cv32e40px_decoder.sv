@@ -60,6 +60,9 @@ module cv32e40px_decoder
   output logic        ecall_insn_o,            // environment call (syscall) instruction encountered
   output logic        wfi_o       ,            // pipeline flush is requested
 
+  output logic        wrs_nto_o,               // RV32A Zawrs: wrs.nto decoded
+  output logic        wrs_sto_o,               // RV32A Zawrs: wrs.sto decoded
+
   output logic        fencei_insn_o,           // fence.i instruction
 
   output logic        rega_used_o,             // rs1 is used by current instruction
@@ -154,6 +157,8 @@ module cv32e40px_decoder
 
   input  logic        debug_mode_i,            // processor is in debug mode
   input  logic        debug_wfi_no_sleep_i,    // do not let WFI cause sleep
+
+  input  logic        debug_wrs_no_sleep_i,    // RV32A Zawrs: disables sleep on WRS
 
   // jump/branches
   output logic [1:0]  ctrl_transfer_insn_in_dec_o,  // control transfer instruction without deassert
@@ -273,6 +278,9 @@ module cv32e40px_decoder
     ebrk_insn_o                    = 1'b0;
     ecall_insn_o                   = 1'b0;
     wfi_o                          = 1'b0;
+
+    wrs_nto_o                      = 1'b0;
+    wrs_sto_o                      = 1'b0;
 
     fencei_insn_o                  = 1'b0;
 
@@ -2804,6 +2812,28 @@ module cv32e40px_decoder
                   alu_op_b_mux_sel_o = OP_B_IMM;
                   imm_b_mux_sel_o = IMMB_I;
                   alu_operator_o = ALU_ADD;
+                end
+              end
+
+              12'h00D:  // wrs.nto (RV32A Zawrs)
+              begin
+                wrs_nto_o = 1'b1;
+                if (debug_wrs_no_sleep_i) begin
+                  // treat as NOP in debug / single-step / cluster
+                  alu_op_b_mux_sel_o = OP_B_IMM;
+                  imm_b_mux_sel_o    = IMMB_I;
+                  alu_operator_o     = ALU_ADD;
+                end
+              end
+
+              12'h01D:  // wrs.sto (RV32A Zawrs)
+              begin
+                wrs_sto_o = 1'b1;
+                if (debug_wrs_no_sleep_i) begin
+                  // treat as NOP in debug / single-step / cluster
+                  alu_op_b_mux_sel_o = OP_B_IMM;
+                  imm_b_mux_sel_o    = IMMB_I;
+                  alu_operator_o     = ALU_ADD;
                 end
               end
 
